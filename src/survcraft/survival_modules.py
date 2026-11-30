@@ -2750,7 +2750,7 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
         )
         self.latents = torch.nn.ModuleDict(zip(latent_names, latents))
         self.n_causes = len(latents)
-        self.register_buffer("time_grid", time_grid)
+        self.register_buffer("time_grid", time_grid)  # shared integration grid
 
     def _stack_latents(self, mode, params, times):
         r"""Evaluate one mode for every latent, stacking causes on the last axis.
@@ -2776,18 +2776,20 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
 
     @staticmethod
     def _prod_others(x):
-        r"""Compute the product over the last axis excluding each element.
+        r"""Util function to compute a vector of products over the last axis of a tensor, where in each position k the k-th element is left out.
+            This is used to compute the subdensity f_k(t) prod_{j != k} S_j(t) = h_k(t) S(t) for each cause k, when f_k(t) and S_k(t) are known.
 
         Parameters
         ----------
         x : torch.Tensor, shape (..., n_causes)
             Factors to multiply.
+            x is meant to be the latent survival functions S_k(t) for each cause k.
 
         Returns
         -------
         torch.Tensor, shape (..., n_causes)
             ``out[..., k]`` equals the product of ``x[..., j]`` for j != k.
-
+            
         Notes
         -----
         Uses exclusive prefix and suffix cumulative products instead of
@@ -2796,7 +2798,7 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
         """
         ones = torch.ones_like(x[..., :1])
         # prefix[k] = prod_{j<k} x_j
-        prefix = torch.cumprod(torch.cat([ones, x[..., :-1]], dim=-1), dim=-1)
+        prefix = torch.cumprod(torch.cat([ones, x[..., :-1]], dim=-1), dim=-1) 
         # suffix[k] = prod_{j>k} x_j, built as a prefix product of the reversed factors
         suffix = torch.cumprod(torch.cat([ones, x.flip(-1)[..., :-1]], dim=-1), dim=-1).flip(-1)
         return prefix * suffix
