@@ -357,8 +357,8 @@ def full_likelihood_multi(model, x, events, times, skip, gpu, censoring_alpha, c
             x_, t_, e_ = x[mask], times[mask], events[mask]
         # The diagonal pairs each sample with its own time: shape (m,) for
         # single-risk modes, (n_causes, m) for cause-specific modes.
-        preds = torch.diagonal(model(mode, x_, t_, check_divergence=check_divergence), dim1=0, dim2=1)
-        if preds.ndim == 2:
+        preds = torch.diagonal(model(mode, x_, t_, check_divergence=check_divergence), dim1=0, dim2=1) # has shape (batch_size,) for single-risk modes, (n_causes, batch_size) for cause-specific modes, where m is the number of samples in the current group (event or censoring)
+        if preds.ndim == 2: # check if the model returned a 2D tensor (n_causes, batch_size) for cause-specific modes
             if e_.numel() and e_.max() > preds.shape[0]:
                 raise ValueError(f"event codes go up to {e_.max().item()} but the model has {preds.shape[0]} causes")
             # Keep the subdensity of each sample's observed cause (code k -> row k-1).
@@ -484,7 +484,7 @@ class FullLikelihoodLoss(BaseSurvivalLoss):
         FullLikelihoodLoss : Implemented formula and reduction.
         BaseSurvivalLoss : Shared model, tensor, and device contracts.
         """
-        events = check_survival_outcomes(events, times)
+        events = check_survival_outcomes(events, times)  #replace integer cause codes with boolean indicators for observed events
 
         skip = check_divergence == "skip"
         policy = "no" if skip else check_divergence
@@ -582,9 +582,9 @@ class CompetingRisksLikelihoodLoss(FullLikelihoodLoss):
         CompetingRisksLikelihoodLoss : Implemented formula and reduction.
         BaseSurvivalLoss : Shared model, tensor, and device contracts.
         """
-        check_survival_outcomes(events, times)  # validation only; codes are kept
-        skip = check_divergence == "skip"
-        policy = "no" if skip else check_divergence
+        check_survival_outcomes(events, times)  # validation only; codes are kept (not converted to boolean)
+        skip = check_divergence == "skip"  
+        policy = "no" if skip else check_divergence # policy establishes the behavior for handling divergent cases
         return full_likelihood_multi(
             model, x, events.long(), times, skip, self.gpu, self.censoring_alpha, policy,
             event_mode="cs_density",
@@ -694,7 +694,7 @@ class BrierLoss(BaseSurvivalLoss):
         BrierLoss : Implemented formula and reduction.
         BaseSurvivalLoss : Shared model, tensor, and device contracts.
         """
-        events = check_survival_outcomes(events, times)
+        events = check_survival_outcomes(events, times) #replace integer cause codes with boolean indicators for observed events
 
         utimes = torch.unique(times[events] if events.any() else times)
         preds, retained = _predict_with_mask(model, "failure", x, utimes, check_divergence=check_divergence)
@@ -864,7 +864,7 @@ class ClassificationLoss(BaseSurvivalLoss):
         ClassificationLoss : Implemented formula and reduction.
         BaseSurvivalLoss : Shared model, tensor, and device contracts.
         """
-        events = check_survival_outcomes(events, times)
+        events = check_survival_outcomes(events, times)  #replace integer cause codes with boolean indicators for observed events
 
         # get predictions at appropriate times
         pred_times = self.get_times(events, times)
@@ -1183,7 +1183,7 @@ class SquaredLoss(BaseSurvivalLoss):
         SquaredLoss : Implemented formula and reduction.
         BaseSurvivalLoss : Shared model, tensor, and device contracts.
         """
-        events = check_survival_outcomes(events, times)
+        events = check_survival_outcomes(events, times)  #replace integer cause codes with boolean indicators for observed events
         preds, retained = _predict_with_mask(model, "expected_time", x, check_divergence=check_divergence)
         if retained is not None:
             preds = preds[retained]
@@ -1477,5 +1477,5 @@ class PartialLikelihoodLoss(BaseSurvivalLoss):
         PartialLikelihoodLoss : Implemented formula and reduction.
         BaseSurvivalLoss : Shared model, tensor, and device contracts.
         """
-        events = check_survival_outcomes(events, times)
+        events = check_survival_outcomes(events, times)  #replace integer cause codes with boolean indicators for observed events
         return partial_likelihood_vec_safe(model, x, events, times, epsilon=self.epsilon, check_divergence=check_divergence)
