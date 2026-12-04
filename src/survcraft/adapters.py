@@ -1513,8 +1513,11 @@ class SurvivalPredictor(SurvivalEstimator):
         Cached device, created on first device use.
     train_history_ : list of tuple
         Each recorded epoch contains a NumPy vector of usable batch losses
-        and a dict of test loss names to Python floats. Reset when the model
-        is rebuilt; populated only when history=True.
+        and a dict of test loss values (Python floats) keyed by
+        :meth:`survcraft.loss_modules.BaseSurvivalLoss.history_key`: the class
+        name, followed by the non-default objective arguments if any (e.g.
+        ``"BrierLoss(target='latent')"``). Reset when the model is rebuilt;
+        populated only when history=True.
 
     Notes
     -----
@@ -1648,6 +1651,49 @@ class SurvivalPredictor(SurvivalEstimator):
             raise ValueError(f"{name}'s times must be finite nonnegative numbers")
         return event.copy(), time.copy()
 
+    def _prepare_cause_codes(self, event: numpy.ndarray, name: str) -> numpy.ndarray:
+        r"""Validate cause codes against the model and put them in canonical form.
+
+        Parameters
+        ----------
+        event : numpy.ndarray of bool or int, shape (n_samples,)
+            Observed-event indicators or nonnegative integer cause codes.
+        name : str
+            Argument name used in diagnostics.
+
+        Returns
+        -------
+        numpy.ndarray of bool or int, shape (n_samples,)
+            ``event`` unchanged for multi-cause models and boolean events;
+            for single-cause models, the all-cause indicator ``event > 0``.
+
+        Raises
+        ------
+        ValueError
+            If the model has several causes and a code exceeds their number.
+
+        Notes
+        -----
+        Runs on the host arrays before training, so that losses never need a
+        device-to-host readback to validate codes. With one cause every event
+        is an event of that cause, for any loss target, so integer codes are
+        collapsed here: the losses then never receive a code larger than the
+        number of causes. The rule depends only on the model, not on the loss,
+        which may be a combination or a custom callable.
+        """
+        n_causes = getattr(self.model_.survival_module, "n_causes", 1)
+        event = numpy.asarray(event)
+        if event.dtype == numpy.bool_:
+            return event
+        if n_causes == 1:
+            # single cause: any positive code is the (only) event
+            return event > 0
+        if event.max(initial=0) > n_causes:
+            raise ValueError(
+                f"{name} codes go up to {event.max()} but the model has {n_causes} causes"
+            )
+        return event
+
     def fit(
         self,
         X: numpy.ndarray,
@@ -1736,8 +1782,10 @@ class SurvivalPredictor(SurvivalEstimator):
         test_data : tuple of numpy.ndarray, optional
             ``(X_test, event_test, time_test)`` for test-loss history.
         test_losses : sequence of survcraft.loss_modules.BaseSurvivalLoss, optional
-            Test objectives; defaults to the training loss. Recorded by class
-            name, so duplicate classes overwrite earlier entries.
+            Test objectives; defaults to the training loss. Recorded under
+            their ``history_key()`` (class name plus non-default objective
+            arguments; class name for custom callables), so only identically
+            configured objectives overwrite each other.
 
         Returns
         -------
@@ -1788,6 +1836,12 @@ class SurvivalPredictor(SurvivalEstimator):
             # TODO move here loss compilation and optimizer (into self.loss_ and self.optimizer_) so that in warm start we keep them
             # what about test losses?
 
+        # Cause codes must not exceed the number of model causes, and are
+        # collapsed to event > 0 for single-cause models. Doing it here, once
+        # on the CPU arrays, spares the losses a device-to-host readback per
+        # batch; it also covers warm starts, whose model was built from other data.
+        event = self._prepare_cause_codes(event, "event")
+
         if isinstance(self.loss, Module):
             self.loss.to(self._get_device())
 
@@ -1815,12 +1869,22 @@ class SurvivalPredictor(SurvivalEstimator):
         # if test_data > 0 and test_data < 1: # could implement splitting
         if test_data is not None:
             assert len(test_data) == 3
-            X_test, event_test, time_test = self._validate_dataset(*test_data)
+            X_test, event_test, time_test = test_data
+            event_test = self._prepare_cause_codes(event_test, "test event")
+            X_test, event_test, time_test = self._validate_dataset(X_test, event_test, time_test)
             if test_losses is None:
                 test_losses = [self.loss]
             for lf in test_losses:
                 if isinstance(lf, Module):
                     lf.to(self._get_device())
+            # History keys describe each objective, including its non-default
+            # arguments (e.g. "BrierLoss(target='latent')"), so that losses of
+            # the same class with different targets do not overwrite each other.
+            # Custom callables without history_key fall back to their class name.
+            test_loss_keys = [
+                lf.history_key() if hasattr(lf, "history_key") else lf.__class__.__name__
+                for lf in test_losses
+            ]
 
         optimizer = torch.optim.Adam(self.model_.parameters(), lr=self.learning_rate, weight_decay=self.weight_decay)
         training_loss = self.loss
@@ -1933,11 +1997,11 @@ class SurvivalPredictor(SurvivalEstimator):
                 self.model_.eval()
                 with torch.no_grad():
                     test_losses_vals = {
-                        lf.__class__.__name__: lf(
+                        key: lf(
                             self.model_, X_test, event_test, time_test,
                             check_divergence=self.check_divergence,
                         ).item()
-                        for lf in test_losses
+                        for key, lf in zip(test_loss_keys, test_losses)
                     }
 
             if self.history:
