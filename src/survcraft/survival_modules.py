@@ -2682,7 +2682,7 @@ class CompetingRisksSurvivalModule(BaseSurvivalModule):
     :math:`=\sum_k h_k`, ``cs_density`` :math:`=h_kS=f_k\prod_{j\neq k}S_j`,
     ``density`` :math:`=\sum_k f_k\prod_{j\neq k}S_j`, and
     ``latent_survival`` :math:`=S_k`. Training with
-    :class:`survcraft.loss_modules.CompetingRisksLikelihoodLoss` therefore
+    :class:`survcraft.loss_modules.FullLikelihoodLoss` with ``target="latent"`` therefore
     never integrates.
 
     Only ``cif`` requires a quadrature. It is evaluated on the sorted union of
