@@ -94,16 +94,6 @@ def check_survival_outcomes(events, times, target="all_cause"):
     return events.long()
 
 
-
-def _predict_with_mask(model, mode, x, times=None, check_divergence="raise"):
-    policy = "no" if check_divergence == "skip" else check_divergence
-    preds = model(mode, x, times, check_divergence=policy)
-    if check_divergence == "skip":
-        retained = torch.isfinite(preds).reshape(len(x), -1).all(dim=1)
-    else:
-        retained = None
-    return preds, retained
-
 def _is_default(value, default):
     r"""Tell whether a stored constructor argument equals its default."""
     if default is inspect.Parameter.empty:
@@ -221,10 +211,9 @@ class BaseSurvivalLoss(torch.nn.Module, abc.ABC):
             True for an observed event, False for right censoring.
         time : torch.Tensor, shape (n_samples,)
             Finite nonnegative event or censoring times on the model device.
-        check_divergence : {"raise", "warn", "skip", "no"}, default="raise"
-            Forward warn/raise checks to the model, omit non-finite individuals
-            for skip, or disable checks for no. Output filtering alone does not
-            guarantee finite gradients.
+        check_divergence : {"raise", "warn", "no"}, default="raise"
+            Policy forwarded to the model: raise or warn on non-finite
+            predictions, or disable the checks for no.
 
         Returns
         -------
@@ -350,10 +339,9 @@ class LinearCombinationLoss(BaseSurvivalLoss):
             True for an observed event, False for right censoring.
         time : torch.Tensor, shape (n_samples,)
             Finite nonnegative event or censoring times on the model device.
-        check_divergence : {"raise", "warn", "skip", "no"}, default="raise"
-            Forward warn/raise checks to the model, omit non-finite individuals
-            for skip, or disable checks for no. Output filtering alone does not
-            guarantee finite gradients.
+        check_divergence : {"raise", "warn", "no"}, default="raise"
+            Policy forwarded to the model: raise or warn on non-finite
+            predictions, or disable the checks for no.
 
         Returns
         -------
@@ -397,43 +385,113 @@ class LinearCombinationLoss(BaseSurvivalLoss):
         """
         return " + ".join(f"{c} * {l}" for l, c in zip(self.losses, self.coeffs))
 
-def full_likelihood_parallelized(model, params, events, times):
-    '''
-    version of the full likelihood loss that is parallelized, meaning it asks the model to compute both survival and density in one call.
-    This is more efficient for models which derive the density from the survival (or vice versa) instead of computing them independently,
-    since it avoids computing the same intermediate values twice.
-    To call this function instead of the default one, modify the call in the class FullLikelihoodLoss.
-    '''
-    n_samples = times.shape[0]
-        
-    unique_times, inverse_indeces = torch.unique(times, sorted=True, return_inverse=True)   # inverse_indeces is an array of lenght n_samples, where each element is the index of the corresponding time in unique_times
-        
-    survival, density = model("survival_and_density", params, unique_times)
-
-    # Select the appropriate density and survival values for each sample using the inverse indeces
-    row_indeces = torch.arange(n_samples, device=times.device)
-    density_at_time = density[row_indeces, inverse_indeces]
-    survival_at_time = survival[row_indeces, inverse_indeces]
-
-    event_loss = -safe_log(density_at_time[events]).sum() if events.any() else torch.tensor(0.0, device=times.device)
-    censoring_loss = -safe_log(survival_at_time[~events]).sum() if (~events).any() else torch.tensor(0.0, device=times.device)
-
-    return (event_loss + censoring_loss) / n_samples
-
-def _at_own_times(model, mode, x, times, rows, gpu, check_divergence):
-    r"""Evaluate each sample at its own time, for the rows that need it.
+def _use_parallelized_standard_fll(model, gpu):
+    r"""Decide whether one joint survival/density call is the cheaper path for standard likelihood.
 
     Parameters
     ----------
     model : callable
-        ``model(mode, x, times, *, check_divergence)`` returning a matrix
-        (n, n) or (n, n, K): every sample at every requested time.
+        Model passed to the loss. A :class:`survcraft.adapters.TorchModel`
+        exposes its survival module as ``model.survival_module``; any other
+        callable is only guaranteed to support ``"density"`` and
+        ``"survival"``.
+    gpu : bool
+        Evaluation path of the loss.
+
+    Returns
+    -------
+    bool
+        True to use :func:`compute_standard_fll_parallelized`, False to use
+        :func:`compute_standard_fll`.
+
+    Notes
+    -----
+    Both paths compute the same value; they differ in cost.
+
+    - Without a survival module, or if the module cannot evaluate
+      ``"survival_and_density"`` at per-sample times natively (it would fall
+      back to an (n, n) matrix), the two-call path is kept.
+    - ``gpu=True``: the two-call path already evaluates every row for both
+      outputs, so one joint call does no extra module work and runs the
+      input network and parameter transform once instead of twice. Always
+      joint.
+    - ``gpu=False``: the two-call path evaluates density only on events and
+      survival only on censored samples (n rows in total, network included);
+      the joint call evaluates both outputs on every row. Sharing per-row
+      intermediates is not expected to compensate for the additional work,
+      so it is used only if the module declares
+      ``prefer_joint_call = True``, i.e. a call has a large cost independent
+      of the number of rows.
+
+    The decision reads class attributes only: no device synchronization.
+    """
+    module = getattr(model, "survival_module", None)
+    if module is None:
+        return False
+    if "survival_and_density" not in getattr(module, "per_sample_modes", ()):
+        return False
+    return gpu or bool(getattr(module, "prefer_joint_call", False))
+
+
+def compute_standard_fll_parallelized(model, x, events, times, gpu, censoring_alpha, check_divergence="raise"):
+    r"""Evaluate the standard full negative log likelihood with one joint model call.
+
+    Same value and signature as :func:`compute_standard_fll`, but survival and
+    density come from a single ``"survival_and_density"`` call instead of two
+    separate ones. This pays off for modules that derive one quantity from the
+    other (e.g. density = hazard * survival, or finite-element models whose
+    survival and density share an expensive solve), because the shared
+    intermediates are computed once.
+
+    Parameters
+    ----------
+    model, x, events, times, censoring_alpha, check_divergence
+        As in :func:`compute_standard_fll`.
+    gpu : bool
+        Unused: the joint call already evaluates the whole batch with fixed
+        shapes, which is the gpu path; it is kept for a uniform signature.
+
+    Returns
+    -------
+    torch.Tensor, shape ()
+        :math:`-\frac1N\sum_i[e_i\log f_i(t_i)+\alpha(1-e_i)\log S_i(t_i)]`.
+
+    Notes
+    -----
+    Each sample is evaluated only at its own time (per-sample times of
+    shape (n, 1)), so modules listing ``"survival_and_density"`` in
+    ``per_sample_modes`` do O(n) work. :class:`FullLikelihoodLoss` selects
+    it through ``joint_call`` (by default when :func:`_use_parallelized_standard_fll` says
+    it is cheaper).
+    """
+    # one call: both outputs of shape (n, 1), sample i at its own time t_i
+    survival, density = model("survival_and_density", x, times.unsqueeze(-1),
+                              check_divergence=check_divergence)
+    # keep f on events and S on censored samples; the other entries become 1
+    # (log 0) and masked_fill blocks their gradient, as on the gpu path
+    density = density[:, 0].masked_fill(~events, 1.0)
+    survival = survival[:, 0].masked_fill(events, 1.0)
+    return _standard_fll_from_predictions(density, survival, censoring_alpha)
+
+
+def _evaluate_at_paired_times(model, mode, x, times, rows, gpu, check_divergence):
+    r"""Evaluate each sample at specific, paired times.
+
+    Meant to be called by loss modules that need predictions at the
+    observed times of each sample, e.g. the likelihood of (time, cause) pairs.
+
+    Parameters
+    ----------
+    model : callable
+        ``model(mode, x, times, *, check_divergence)`` accepting per-sample
+        times of shape (n, 1) and returning (n, 1) or (n, 1, K), as
+        :class:`survcraft.adapters.TorchModel` does.
     mode : str
         Prediction mode, e.g. ``"density"``, ``"survival"``, ``"cs_hazard"``.
     x : torch.Tensor, shape (n, n_features)
         Feature matrix.
     times : torch.Tensor, shape (n,)
-        Observed times; sample i is evaluated at ``times[i]``.
+        Observed times; sample i is evaluated at ``times[i]`` only.
     rows : torch.Tensor of bool, shape (n,), or None
         Samples whose prediction is needed; None means all of them.
     gpu : bool
@@ -447,19 +505,21 @@ def _at_own_times(model, mode, x, times, rows, gpu, check_divergence):
     -------
     torch.Tensor, shape (n,) or (n, K)
         Prediction of sample i at time t_i, aligned with the full batch.
-        Rows not needed hold 1.0, whose log is 0 and which counts as finite,
-        so callers can take logs, sum, and test finiteness on the full batch
-        without further masking.
+        Rows not needed hold 1.0, whose log is 0, so callers can take logs
+        and sum on the full batch without further masking.
+
+    Notes
+    -----
+    Times are passed as per-sample times (one column), so modules that
+    support them evaluate O(n) pairs instead of an (n, n) matrix; the others
+    fall back to the matrix inside the module.
     """
     if rows is None or gpu:
-        preds = model(mode, x, times, check_divergence=check_divergence)
+        preds = model(mode, x, times.unsqueeze(-1), check_divergence=check_divergence)
     else:
-        preds = model(mode, x[rows], times[rows], check_divergence=check_divergence)
-
-    # Pair each sample with its own time. torch.diagonal returns a view (no
-    # copy) and puts the diagonal axis last: (n, n) -> (n,), (n, n, K) -> (K, n);
-    # movedim brings the sample axis back to the front -> (n,) or (n, K).
-    preds = torch.diagonal(preds, dim1=0, dim2=1).movedim(-1, 0)
+        preds = model(mode, x[rows], times[rows].unsqueeze(-1), check_divergence=check_divergence)
+    # drop the single time column: (n, 1) -> (n,), (n, 1, K) -> (n, K)
+    preds = preds[:, 0]
 
     if rows is None:
         return preds
@@ -474,52 +534,8 @@ def _at_own_times(model, mode, x, times, rows, gpu, check_divergence):
     return full.index_put((rows,), preds)
 
 
-def _keep_finite(finite, *preds):
-    r"""Replace the predictions of samples dropped by the skip policy with 1.0.
-
-    Parameters
-    ----------
-    finite : torch.Tensor of bool, shape (n,)
-        Samples retained.
-    *preds : torch.Tensor, shape (n,) or (n, K)
-        Predictions aligned with the batch.
-
-    Returns
-    -------
-    tuple of torch.Tensor
-        The predictions, with every value of a dropped sample set to 1.0
-        *before* any logarithm: log(1) = 0, and neither NaN nor inf can enter
-        the forward or backward computation of the loss.
-    """
-    return tuple(
-        p.masked_fill(~finite.view(-1, *[1] * (p.ndim - 1)), 1.0) for p in preds
-    )
-
-
-def _mean_negative_log_lik(log_lik, finite, skip):
-    r"""Reduce per-sample log likelihoods to the scalar loss.
-
-    Parameters
-    ----------
-    log_lik : torch.Tensor, shape (n,)
-        Per-sample log likelihood; dropped samples must already contribute 0.
-    finite : torch.Tensor of bool, shape (n,)
-        Samples retained under skip.
-    skip : bool
-        Normalize by the retained samples instead of the batch size.
-
-    Returns
-    -------
-    torch.Tensor, shape ()
-        ``-sum(log_lik) / N``. Under skip with no retained sample this is
-        0/0 = NaN, so the trainer can skip the optimizer step.
-    """
-    n = finite.sum() if skip else len(log_lik)
-    return -log_lik.sum() / n
-
-
-def all_cause_likelihood(model, x, events, times, skip, gpu, censoring_alpha, check_divergence="raise"):
-    r"""Evaluate the all-cause negative log likelihood.
+def compute_standard_fll(model, x, events, times, gpu, censoring_alpha, check_divergence="raise"):
+    r"""Evaluate the standard full negative log likelihood of the all-cause time.
 
     Parameters
     ----------
@@ -527,10 +543,8 @@ def all_cause_likelihood(model, x, events, times, skip, gpu, censoring_alpha, ch
         As in :meth:`FullLikelihoodLoss.forward`.
     events : torch.Tensor of bool, shape (n,)
         All-cause event indicators.
-    skip : bool
-        Drop samples whose needed prediction is non-finite.
     gpu : bool
-        Evaluation path of :func:`_at_own_times`.
+        Evaluation path of :func:`_evaluate_at_paired_times`.
     censoring_alpha : float
         Weight of the censored term.
     check_divergence : {"raise", "warn", "no"}
@@ -543,19 +557,33 @@ def all_cause_likelihood(model, x, events, times, skip, gpu, censoring_alpha, ch
         with logarithms floored by :func:`safe_log`.
     """
     # f on events, S on censored samples; the other entries are 1 (log 0)
-    density = _at_own_times(model, "density", x, times, events, gpu, check_divergence)
-    survival = _at_own_times(model, "survival", x, times, ~events, gpu, check_divergence)
+    density = _evaluate_at_paired_times(model, "density", x, times, events, gpu, check_divergence)
+    survival = _evaluate_at_paired_times(model, "survival", x, times, ~events, gpu, check_divergence)
 
-    finite = density.isfinite() & survival.isfinite()
-    if skip:
-        density, survival = _keep_finite(finite, density, survival)
+    return _standard_fll_from_predictions(density, survival, censoring_alpha)
 
+
+def _standard_fll_from_predictions(density, survival, censoring_alpha):
+    r"""Reduce aligned density and survival predictions to the standard full negative log likelihood.
+
+    Parameters
+    ----------
+    density, survival : torch.Tensor, shape (n,)
+        f_i(t_i) on events and S_i(t_i) on censored samples, 1.0 elsewhere.
+    censoring_alpha : float
+        Weight of the censored term.
+
+    Returns
+    -------
+    torch.Tensor, shape ()
+        Mean negative log likelihood (see :func:`compute_standard_fll`).
+    """
     log_lik = safe_log(density) + censoring_alpha * safe_log(survival)
-    return _mean_negative_log_lik(log_lik, finite, skip)
+    return -log_lik.mean()
 
 
-def latent_likelihood(model, x, events, times, skip, gpu, censoring_alpha, check_divergence="raise"):
-    r"""Evaluate the competing-risks negative log likelihood through latent terms.
+def compute_competing_fll(model, x, events, times, gpu, censoring_alpha, check_divergence="raise"):
+    r"""Evaluate the competing-risks full negative log likelihood through latent terms.
 
     Parameters
     ----------
@@ -563,8 +591,8 @@ def latent_likelihood(model, x, events, times, skip, gpu, censoring_alpha, check
         As in :meth:`FullLikelihoodLoss.forward`.
     events : torch.Tensor of int64, shape (n,)
         Cause codes, 0 meaning right censoring.
-    skip, gpu, censoring_alpha, check_divergence
-        As in :func:`all_cause_likelihood`.
+    gpu, censoring_alpha, check_divergence
+        As in :func:`compute_standard_fll`.
 
     Returns
     -------
@@ -585,9 +613,9 @@ def latent_likelihood(model, x, events, times, skip, gpu, censoring_alpha, check
     observed = events > 0
 
     # S_k(t_i) is needed for every sample: (n, K)
-    latent_survival = _at_own_times(model, "latent_survival", x, times, None, gpu, check_divergence)
+    latent_survival = _evaluate_at_paired_times(model, "latent_survival", x, times, None, gpu, check_divergence)
     # h_k(t_i) only for events; censored rows hold 1 in every column: (n, K)
-    cs_hazard = _at_own_times(model, "cs_hazard", x, times, observed, gpu, check_divergence)
+    cs_hazard = _evaluate_at_paired_times(model, "cs_hazard", x, times, observed, gpu, check_divergence)
 
     # Hazard of the observed cause: (n,)
     if cs_hazard.shape[-1] == 1:
@@ -602,13 +630,9 @@ def latent_likelihood(model, x, events, times, skip, gpu, censoring_alpha, check
         # adapter; an out-of-range code makes gather fail, not pass silently.
         hazard = cs_hazard.gather(-1, (events - 1).clamp_min(0).unsqueeze(-1)).squeeze(-1)
 
-    finite = latent_survival.isfinite().all(dim=-1) & hazard.isfinite()
-    if skip:
-        latent_survival, hazard = _keep_finite(finite, latent_survival, hazard)
-
     weight = torch.where(observed, 1.0, censoring_alpha).to(latent_survival.dtype)
     log_lik = safe_log(hazard) + weight * safe_log(latent_survival).sum(dim=-1)
-    return _mean_negative_log_lik(log_lik, finite, skip)
+    return -log_lik.mean()
 
 
 class FullLikelihoodLoss(BaseSurvivalLoss):
@@ -627,6 +651,14 @@ class FullLikelihoodLoss(BaseSurvivalLoss):
         Likelihood of the all-cause outcome, ignoring causes, or of the
         (time, cause) outcome of a competing-risks model, evaluated through
         its latent distributions.
+    joint_call : {"auto", True, False}, default="auto"
+        For ``"all_cause"`` only: evaluate survival and density with one
+        ``"survival_and_density"`` call (:func:`compute_standard_fll_parallelized`)
+        or with two separate calls (:func:`compute_standard_fll`). ``"auto"``
+        chooses per call with :func:`_use_parallelized_standard_fll`. Both give the same
+        value, so this is not part of :meth:`history_key`; the joint call
+        evaluates the whole batch even with gpu_mode=False, which matters
+        only for batch-dependent layers in training mode.
 
     Attributes
     ----------
@@ -636,13 +668,16 @@ class FullLikelihoodLoss(BaseSurvivalLoss):
         Selected evaluation path.
     target : str
         Selected likelihood.
+    joint_call : str or bool
+        Selected evaluation strategy for ``"all_cause"``.
 
     Raises
     ------
     ValueError
         If censoring_alpha is negative, target is unknown (``"cif"`` included,
-        see Notes), or gpu_mode is not a boolean (the legacy reference path
-        selected by None has been removed).
+        see Notes), gpu_mode is not a boolean (the legacy reference path
+        selected by None has been removed), or joint_call is not one of
+        ``"auto"``, True, False.
 
     Notes
     -----
@@ -689,15 +724,14 @@ class FullLikelihoodLoss(BaseSurvivalLoss):
     Both targets use :math:`\ell(p)=\log\max(p,10^{-12})` (:func:`safe_log`):
     a zero or tiny probability is a large finite penalty with zero gradient,
     while NaN or positive infinity give a non-finite loss that the divergence
-    policy reports. Empty groups contribute zero. Under skip, a sample is
-    omitted if a probability it needs is non-finite (for ``"latent"``, any
-    of its latent survivals or its observed-cause hazard) and N counts
-    retained individuals; no retained individuals produces a NaN loss for
-    the trainer to skip. Output filtering cannot repair invalid upstream
-    model computations.
+    policy reports. Empty groups contribute zero.
 
-    Both paths request (n, n) matrices from the model and use their
-    diagonals (:func:`_at_own_times`). Uses the :class:`BaseSurvivalLoss`
+    Both paths evaluate each sample only at its own time, through per-sample
+    times (:func:`_evaluate_at_paired_times`): O(n) work for modules that support them,
+    an (n, n) matrix inside the others. For ``"all_cause"``, ``joint_call``
+    chooses between two calls (density, survival) and one joint
+    ``"survival_and_density"`` call; see :func:`_use_parallelized_standard_fll` for the
+    automatic rule. Uses the :class:`BaseSurvivalLoss`
     contract.
     """
     # arguments shown in history_key when not at their defaults
@@ -706,7 +740,8 @@ class FullLikelihoodLoss(BaseSurvivalLoss):
     # a "cif" target would be the same objective as "latent"
     targets = ("all_cause", "latent")
 
-    def __init__(self, censoring_alpha: float = 1.0, gpu_mode: bool = False, target: str = "all_cause"):
+    def __init__(self, censoring_alpha: float = 1.0, gpu_mode: bool = False, target: str = "all_cause",
+                 joint_call="auto"):
         r"""Initialize objective options and registered state.
 
         See Also
@@ -729,9 +764,12 @@ class FullLikelihoodLoss(BaseSurvivalLoss):
                 f"gpu_mode must be True or False, got {gpu_mode!r}"
                 + ("; the legacy reference path (None) has been removed" if gpu_mode is None else "")
             )
+        if not (isinstance(joint_call, bool) or joint_call == "auto"):
+            raise ValueError(f'joint_call must be "auto", True or False, got {joint_call!r}')
         self.censoring_alpha = censoring_alpha
         self.gpu = gpu_mode
         self.target = target
+        self.joint_call = joint_call
 
     def forward(self, model, x, events, times, *, check_divergence="raise"):
         r"""Compute the scalar objective defined by this loss.
@@ -751,7 +789,7 @@ class FullLikelihoodLoss(BaseSurvivalLoss):
             positive code is an event.
         times : torch.Tensor, shape (n_samples,)
             Finite nonnegative event or censoring times on the model device.
-        check_divergence : {"raise", "warn", "skip", "no"}, default="raise"
+        check_divergence : {"raise", "warn", "no"}, default="raise"
             Per-call policy following :meth:`BaseSurvivalLoss.forward`.
 
         Returns
@@ -775,15 +813,16 @@ class FullLikelihoodLoss(BaseSurvivalLoss):
         # booleans for "all_cause", int64 cause codes for "latent"
         events = check_survival_outcomes(events, times, self.target)
 
-        skip = check_divergence == "skip"
-        # the model only checks non-finite outputs for warn/raise; under skip
-        # they are filtered here, sample by sample
-        policy = "no" if skip else check_divergence
-        likelihood = latent_likelihood if self.target == "latent" else all_cause_likelihood
-        return likelihood(model, x, events, times, skip, self.gpu, self.censoring_alpha, policy)
+        if self.target == "latent":
+            likelihood = compute_competing_fll
+        else:
+            # resolved per call: attribute lookups only, no device work
+            joint = _use_parallelized_standard_fll(model, self.gpu) if self.joint_call == "auto" else self.joint_call
+            likelihood = compute_standard_fll_parallelized if joint else compute_standard_fll
+        return likelihood(model, x, events, times, self.gpu, self.censoring_alpha, check_divergence)
 
 
-def squared_loss(expected_times, events, times):
+def compute_squared_loss(expected_times, events, times):
     r"""Penalize observed time errors and early predictions under censoring.
 
     Parameters
@@ -821,7 +860,7 @@ def squared_loss(expected_times, events, times):
     return torch.mean(torch.square(deltas * weights))
 
 
-def classification_targets(target, pred_times, events, times, n_causes):
+def build_classification_targets(target, pred_times, events, times, n_causes):
     r"""Build informative masks and binary labels for a classification target.
 
     Parameters
@@ -974,16 +1013,10 @@ class ClassificationLoss(BaseSurvivalLoss):
     out-of-range codes are otherwise treated as uninformative under
     ``"latent"`` and as events of no cause under ``"cif"``.
 
-    Under check_divergence="skip", an individual is omitted if any predicted
-    probability on the original evaluation grid (for any cause) is
-    non-finite. The grid is not recomputed after skipping. No retained
-    informative triples produces a NaN loss, allowing the trainer to skip
-    that batch.
-
     With gpu_mode=True, predictions and labels keep their full (n, T, K)
     shape during reduction; excluded predictions are replaced with safe
-    values before evaluating the criterion. With gpu_mode=False, retained
-    rows and informative triples are selected by boolean indexing. Both
+    values before evaluating the criterion. With gpu_mode=False, informative
+    triples are selected by boolean indexing. Both
     paths use labels with the prediction dtype and compute the same
     objective up to floating-point rounding. Neither repairs invalid
     upstream gradients. Grid selection can still synchronize CUDA even in
@@ -1054,7 +1087,7 @@ class ClassificationLoss(BaseSurvivalLoss):
             positive code is an event.
         times : torch.Tensor, shape (n_samples,)
             Finite nonnegative event or censoring times on the model device.
-        check_divergence : {"raise", "warn", "skip", "no"}, default="raise"
+        check_divergence : {"raise", "warn", "no"}, default="raise"
             Per-call policy following :meth:`BaseSurvivalLoss.forward`.
 
         Returns
@@ -1083,9 +1116,7 @@ class ClassificationLoss(BaseSurvivalLoss):
         # get predictions at appropriate times
         pred_times = self.get_times(observed, times)
 
-        preds, retained = _predict_with_mask(
-            model, TARGET_MODES[self.target], x, pred_times, check_divergence=check_divergence
-        )
+        preds = model(TARGET_MODES[self.target], x, pred_times, check_divergence=check_divergence)
         if preds.ndim == 2:
             # "failure" has no cause axis: add one of length 1, so that every
             # target shares the (n, T, K) layout below
@@ -1093,11 +1124,8 @@ class ClassificationLoss(BaseSurvivalLoss):
         n_causes = preds.shape[-1]
 
         if self.gpu:
-            # Keep masks on-device instead of extracting variable-length rows
-            # or triples. Skipping removes every triple of the affected individual.
-            mask, y = classification_targets(self.target, pred_times, events, times, n_causes)
-            if retained is not None:
-                mask = mask & retained.view(-1, 1, 1)
+            # Keep masks on-device instead of extracting variable-length triples.
+            mask, y = build_classification_targets(self.target, pred_times, events, times, n_causes)
 
             # Mask before the criterion: NaNs and invalid BCE probabilities in
             # excluded triples must never enter its forward/backward calculation.
@@ -1106,12 +1134,8 @@ class ClassificationLoss(BaseSurvivalLoss):
                 safe_preds, y.to(preds.dtype), reduction="none")
             return pair_losses.masked_fill(~mask, 0.0).sum() / mask.sum()
         else:
-            if retained is not None:
-                preds = preds[retained]
-                events, times = events[retained], times[retained]
-
             # informative triples and their binary outcomes
-            mask, y = classification_targets(self.target, pred_times, events, times, n_causes)
+            mask, y = build_classification_targets(self.target, pred_times, events, times, n_causes)
 
             return self.get_classification_loss()(preds[mask], y[mask].to(preds.dtype))
 
@@ -1454,7 +1478,7 @@ class SquaredLoss(BaseSurvivalLoss):
             True for an observed event, False for right censoring.
         times : torch.Tensor, shape (n_samples,)
             Finite nonnegative event or censoring times on the model device.
-        check_divergence : {"raise", "warn", "skip", "no"}, default="raise"
+        check_divergence : {"raise", "warn", "no"}, default="raise"
             Per-call policy following :meth:`BaseSurvivalLoss.forward`.
 
         Returns
@@ -1476,14 +1500,11 @@ class SquaredLoss(BaseSurvivalLoss):
         BaseSurvivalLoss : Shared model, tensor, and device contracts.
         """
         events = check_survival_outcomes(events, times)  #replace integer cause codes with boolean indicators for observed events
-        preds, retained = _predict_with_mask(model, "expected_time", x, check_divergence=check_divergence)
-        if retained is not None:
-            preds = preds[retained]
-            events, times = events[retained], times[retained]
-        return squared_loss(preds, events, times)
+        preds = model("expected_time", x, check_divergence=check_divergence)
+        return compute_squared_loss(preds, events, times)
 
 
-def partial_likelihood_iter(model, x, events, times):
+def compute_partial_likelihood_iter(model, x, events, times):
     # dovrebbe essere la versione generale della cox, dove la hazard function dipende dal tempo
     # here we are passing the model, this is not uniform with other losses
     r"""Compute an experimental partial-likelihood variant.
@@ -1523,7 +1544,7 @@ def partial_likelihood_iter(model, x, events, times):
                 acc += torch.log(hazards[i, i] / torch.sum(hazards[risk_set, i]))
     return -acc
 
-def partial_likelihood_vec(model, x, event, time, epsilon):
+def compute_partial_likelihood_vec(model, x, event, time, epsilon):
     r"""Compute an experimental partial-likelihood variant.
 
     Parameters
@@ -1584,7 +1605,7 @@ def safe_log(x, epsilon=1e-12):
     zero gradient; the floor also keeps 1/x finite, so subnormal values
     cannot produce infinite gradients. NaN stays NaN and positive infinity
     stays infinite, so invalid predictions yield a non-finite loss that the
-    divergence policy reports, unless skip removed them beforehand.
+    divergence policy reports.
     """
     if isinstance(epsilon, Tensor):
         # a registered buffer may live on another device than the predictions
@@ -1592,7 +1613,7 @@ def safe_log(x, epsilon=1e-12):
     return torch.log(torch.clamp(x, min=epsilon))
 
 
-def partial_likelihood_vec_safe(model, x, event, time, epsilon, check_divergence="raise"):
+def compute_partial_likelihood_vec_safe(model, x, event, time, epsilon, check_divergence="raise"):
     r"""Compute a stable summed hazard partial likelihood.
 
     Parameters
@@ -1634,14 +1655,7 @@ def partial_likelihood_vec_safe(model, x, event, time, epsilon, check_divergence
         return torch.zeros((), dtype=time.dtype, device=time.device)
 
     event_times = time[event]
-    hazard, retained = _predict_with_mask(model, "hazard", x, event_times, check_divergence=check_divergence)
-    if retained is not None:
-        event_columns = retained[event]
-        hazard = hazard[retained][:, event_columns]
-        event_times = event_times[event_columns]
-        time, event = time[retained], event[retained]
-        if not event.any():
-            return hazard.sum() * float("nan")
+    hazard = model("hazard", x, event_times, check_divergence=check_divergence)
     risk_sets = time.unsqueeze(-1) >= event_times
     log_hazard = safe_log(hazard, epsilon)
 
@@ -1657,7 +1671,7 @@ def partial_likelihood_vec_safe(model, x, event, time, epsilon, check_divergence
     return -torch.sum(log_lh)
 
 
-def partial_likelihood_sorted(model, x, event, time, epsilon):
+def compute_partial_likelihood_sorted(model, x, event, time, epsilon):
     r"""Compute an experimental partial-likelihood variant.
 
     Parameters
@@ -1757,7 +1771,7 @@ class PartialLikelihoodLoss(BaseSurvivalLoss):
             True for an observed event, False for right censoring.
         times : torch.Tensor, shape (n_samples,)
             Finite nonnegative event or censoring times on the model device.
-        check_divergence : {"raise", "warn", "skip", "no"}, default="raise"
+        check_divergence : {"raise", "warn", "no"}, default="raise"
             Per-call policy following :meth:`BaseSurvivalLoss.forward`.
 
         Returns
@@ -1779,4 +1793,4 @@ class PartialLikelihoodLoss(BaseSurvivalLoss):
         BaseSurvivalLoss : Shared model, tensor, and device contracts.
         """
         events = check_survival_outcomes(events, times)  #replace integer cause codes with boolean indicators for observed events
-        return partial_likelihood_vec_safe(model, x, events, times, epsilon=self.epsilon, check_divergence=check_divergence)
+        return compute_partial_likelihood_vec_safe(model, x, events, times, epsilon=self.epsilon, check_divergence=check_divergence)
