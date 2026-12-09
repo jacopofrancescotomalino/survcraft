@@ -32,7 +32,7 @@ import math
 import functools
 
 
-CheckDivergence = Literal["warn", "raise", "skip", "no"]
+CheckDivergence = Literal["warn", "raise", "no"]
 TensorPrediction = Union[Tensor, dict[str, Tensor]]
 ArrayPrediction = Union[numpy.ndarray, dict[str, numpy.ndarray]]
 Method = TypeVar("Method", bound=Callable[..., Any])
@@ -835,7 +835,7 @@ def shape2str(x: Union[Tensor, numpy.ndarray]) -> str:
     return 'x'.join(map(str, x.shape))
 
 
-check_divergence_values: tuple[CheckDivergence, ...] = "warn", "raise", "skip", "no"
+check_divergence_values: tuple[CheckDivergence, ...] = "warn", "raise", "no"
 class TorchModel(torch.nn.Module):
     r"""Compose a feature map and a survival distribution module.
 
@@ -925,7 +925,7 @@ class TorchModel(torch.nn.Module):
         name : str
             Tensor description for diagnostics.
         times : torch.Tensor, optional
-            Scalar or vector of associated prediction times.
+            Scalar, vector, or (n_samples, m) per-sample prediction times.
         context : mapping, optional
             Additional diagnostic values attached to a raised exception.
         check_divergence : {"raise", "warn", "no"}, default="raise"
@@ -954,6 +954,12 @@ class TorchModel(torch.nn.Module):
                     if times.ndim == 0:
                         bad_sample_num = x_fail.sum()
                         bad_times = times.reshape(1)
+                    elif times.ndim == 2:
+                        # per-sample times: reduce any cause axis, then read
+                        # the times of the failing (sample, time) pairs
+                        pair_fail = x_fail.reshape(times.shape + (-1,)).any(dim=-1)
+                        bad_sample_num = pair_fail.any(dim=1).sum()
+                        bad_times = times[pair_fail].unique()
                     else:
                         bad_sample_num = (x_fail.any(dim=1)).sum()
                         bad_times = times[x_fail.any(dim=0)]
@@ -979,11 +985,12 @@ class TorchModel(torch.nn.Module):
             Prediction mode from :class:`SurvivalEstimator`.
         x : torch.Tensor, shape (n_samples, n_features)
             Features on the model device.
-        times : torch.Tensor, scalar or shape (n_times,), optional
-            Shared evaluation times for time-dependent modes.
-        check_divergence : {"raise", "warn", "skip", "no"}, default="raise"
+        times : torch.Tensor, scalar, shape (n_times,) or (n_samples, m), optional
+            Shared evaluation times for time-dependent modes, or per-sample
+            times (row i for sample i); see
+            :class:`survcraft.survival_modules.BaseSurvivalModule`.
+        check_divergence : {"raise", "warn", "no"}, default="raise"
             Per-call policy for non-finite raw parameters and predictions.
-            Individual skipping is handled by losses; "skip" disables checks here.
 
         Returns
         -------
@@ -1013,6 +1020,10 @@ class TorchModel(torch.nn.Module):
             if mode == "params":
                 for name, values in preds.items():
                     self._check_tensor(values, name=f"params[{name}]", context={"raw_params": params}, check_divergence=check_divergence)
+            elif mode == "survival_and_density":
+                # a (survival, density) pair: check each element
+                for name, values in zip(survival_modules.JOINT_OUTPUTS, preds):
+                    self._check_tensor(values, name=f"{mode}[{name}]", times=times, context={"raw_params": params}, check_divergence=check_divergence)
             else:
                 self._check_tensor(preds, name=mode, times=times, context={"raw_params": params}, check_divergence=check_divergence)
 
@@ -1072,10 +1083,11 @@ class SurvivalEstimator(BaseEstimator):
         is randomly chosen and cached on first use, not distributed across.
     verbose : int, default=0
         Training output level: 0 is quiet, 1 periodic, 2 per epoch, 3 per batch.
-    check_divergence : {'raise', 'warn', 'skip', 'no'}, default='raise'
-        Policy passed to losses and model prediction calls. Skip omits
-        individuals with non-finite predictions within losses; prediction
-        calls preserve all rows and disable checks for this policy.
+    check_divergence : {'raise', 'warn', 'no'}, default='raise'
+        Policy passed to losses and model prediction calls: raise or warn on
+        non-finite raw parameters, predictions and training losses, or
+        disable the checks for no. Under warn, a training batch with a
+        non-finite loss is dropped.
 
     Attributes
     ----------
@@ -1457,10 +1469,11 @@ class SurvivalPredictor(SurvivalEstimator):
         is randomly chosen and cached on first use, not distributed across.
     verbose : int, default=0
         Training output level: 0 is quiet, 1 periodic, 2 per epoch, 3 per batch.
-    check_divergence : {'raise', 'warn', 'skip', 'no'}, default='raise'
-        Policy passed to losses and model prediction calls. Skip omits
-        individuals with non-finite predictions within losses; prediction
-        calls preserve all rows and disable checks for this policy.
+    check_divergence : {'raise', 'warn', 'no'}, default='raise'
+        Policy passed to losses and model prediction calls: raise or warn on
+        non-finite raw parameters, predictions and training losses, or
+        disable the checks for no. Under warn, a training batch with a
+        non-finite loss is dropped.
     batch_size : int, default=256
         Training and validation mini-batch size.
     bulk_batching : bool, default=True
@@ -2073,10 +2086,11 @@ class SurvivalSimulator(SurvivalEstimator):
         is randomly chosen and cached on first use, not distributed across.
     verbose : int, default=0
         Training output level: 0 is quiet, 1 periodic, 2 per epoch, 3 per batch.
-    check_divergence : {'raise', 'warn', 'skip', 'no'}, default='raise'
-        Policy passed to losses and model prediction calls. Skip omits
-        individuals with non-finite predictions within losses; prediction
-        calls preserve all rows and disable checks for this policy.
+    check_divergence : {'raise', 'warn', 'no'}, default='raise'
+        Policy passed to losses and model prediction calls: raise or warn on
+        non-finite raw parameters, predictions and training losses, or
+        disable the checks for no. Under warn, a training batch with a
+        non-finite loss is dropped.
 
     Attributes
     ----------
