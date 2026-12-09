@@ -143,7 +143,7 @@ def plot_outputs(model, X, y=None, max_time=None):
             for col, (ax, (title, values)) in enumerate(zip(row_axes, row)):
                 # Grey samples first so the colored ones stay on top.
                 ax.add_collection(LineCollection([np.column_stack([time_grid, v]) for v in values[~has_event]],
-                                                 colors="0.55", linewidths=0.6, alpha=alpha, zorder=1))
+                                                 colors="0.55", linewidths=0.6, alpha=alpha*0.5, zorder=1))
                 ax.add_collection(LineCollection([np.column_stack([time_grid, v]) for v in values[has_event]],
                                                  colors=colors[has_event], linewidths=0.8, alpha=alpha, zorder=2))
                 if times is not None and col > 0 and has_event.any():
@@ -219,12 +219,13 @@ def _aalen_johansen(times, events, n_causes, z=1.96):
 
 
 def _draw_group_curves(ax, cif, time_grid, colors, n_std, show_ci, individual_alpha,
-                       times, events, empirical_ci):
-    """Draw the expected CIF of each cause for one group and, if times is given, its Aalen-Johansen estimate.
+                       times, events, empirical_ci, causes):
+    """Draw the expected CIF of the given causes for one group and, if times is given, their Aalen-Johansen estimates.
 
-    cif has shape (n_samples, n_times, n_causes) and colors holds one color per cause.
+    cif has shape (n_samples, n_times, n_causes), causes holds the 0-based
+    indices of the causes to draw and colors one color per entry of causes.
     """
-    for k, color in enumerate(colors):
+    for k, color in zip(causes, colors):
         cif_k = cif[..., k]
         # Samples with an event of cause k by t are a sum of independent Bernoulli(F_ik(t)).
         mean = cif_k.mean(axis=0)
@@ -241,8 +242,9 @@ def _draw_group_curves(ax, cif, time_grid, colors, n_std, show_ci, individual_al
         ax.plot(time_grid, mean, color=color, linewidth=2.5, zorder=5, path_effects=mean_effects)
 
     if times is not None:
+        # Estimated on all causes: competing events still shape the CIF of cause k.
         aj_times, aj_cif, aj_lo, aj_hi = _aalen_johansen(times, events, cif.shape[-1])
-        for k, color in enumerate(colors):
+        for k, color in zip(causes, colors):
             ax.step(aj_times, aj_cif[:, k], where="post", color=color, linewidth=2, linestyle="--", zorder=6)
             if empirical_ci:
                 ax.fill_between(aj_times, aj_lo[:, k], aj_hi[:, k],
@@ -251,7 +253,7 @@ def _draw_group_curves(ax, cif, time_grid, colors, n_std, show_ci, individual_al
 
 def plot_expected_survival(model, X, partition=None, y=None, time_grid=None,
                            show_individual=False, show_ci=True, show_empirical=True, empirical_ci=True,
-                           n_std=1.96, n_cols=4):
+                           n_std=1.96, n_cols=4, split_causes=True):
     r"""Plot the expected cumulative incidence of groups of samples against their Aalen-Johansen estimates.
 
     The expected cumulative incidence of cause k in a group is the mean of the
@@ -286,17 +288,23 @@ def plot_expected_survival(model, X, partition=None, y=None, time_grid=None,
         Half-width of the expected CIF band in standard deviations.
     n_cols : int, default=4
         Maximum number of panel columns.
+    split_causes : bool, default=True
+        With two or more causes, draw a separate figure for each cause instead
+        of overlaying all causes in one figure.
 
     Returns
     -------
-    matplotlib.figure.Figure
+    matplotlib.figure.Figure or list of matplotlib.figure.Figure
         With one panel per group; with several groups, a first panel overlays
-        all of them without confidence bands.
+        all of them without confidence bands. With two or more causes and
+        split_causes, a list holding one such figure per cause.
 
     Notes
     -----
-    Each group gets its own hue and each cause its own saturation of that
-    hue. Predictions are solid lines and Aalen-Johansen estimates dashed.
+    Each group gets its own hue. When causes share a figure, each cause gets
+    its own saturation of that hue. Predictions are solid lines and
+    Aalen-Johansen estimates dashed. Aalen-Johansen estimates always account
+    for all causes, so competing events are handled in per-cause figures too.
 
     Given the predicted CIFs :math:`F_{ik}(t)` of the :math:`n` samples of a
     group, the number of samples with an event of cause k by :math:`t` is a
@@ -320,8 +328,19 @@ def plot_expected_survival(model, X, partition=None, y=None, time_grid=None,
     if show_empirical and events.max() > n_causes:
         raise ValueError(f"event codes go up to {events.max()} but the model has {n_causes} causes")
 
+    common = dict(cif=cif, partition=partition, time_grid=time_grid, times=times, events=events,
+                  show_individual=show_individual, show_ci=show_ci, show_empirical=show_empirical,
+                  empirical_ci=empirical_ci, n_std=n_std, n_cols=n_cols)
+    if split_causes and n_causes > 1:
+        return [_expected_survival_figure(causes=[k], title=f"Cause {k + 1}", **common) for k in range(n_causes)]
+    return _expected_survival_figure(causes=list(range(n_causes)), title=None, **common)
+
+
+def _expected_survival_figure(cif, partition, time_grid, times, events, causes, title,
+                              show_individual, show_ci, show_empirical, empirical_ci, n_std, n_cols):
+    """Draw one figure of plot_expected_survival with the curves of the given 0-based causes."""
     labels = np.unique(partition)
-    colors = _group_cause_colors(len(labels), n_causes)
+    colors = _group_cause_colors(len(labels), len(causes))
     # Overview panel only when there are several groups.
     n_panels = len(labels) + (len(labels) > 1)
     n_cols = min(n_cols, n_panels)
@@ -329,6 +348,8 @@ def plot_expected_survival(model, X, partition=None, y=None, time_grid=None,
     fig, axes = plt.subplots(n_rows, n_cols, figsize=(5.2 * n_cols, 4.2 * n_rows),
                              sharex=True, sharey=True, squeeze=False, layout="constrained")
     panels = axes.flat
+    if title is not None:
+        fig.suptitle(title, fontweight="bold")
 
     def draw(ax, label, group_colors, overview):
         mask = partition == label
@@ -337,13 +358,13 @@ def plot_expected_survival(model, X, partition=None, y=None, time_grid=None,
         _draw_group_curves(
             ax, cif[mask], time_grid, group_colors, n_std, show_ci and not overview, individual_alpha,
             times[mask] if show_empirical else None, events[mask] if show_empirical else None,
-            empirical_ci=empirical_ci and not overview,
+            empirical_ci=empirical_ci and not overview, causes=causes,
         )
 
     def counts(mask):
         if not show_empirical:
             return f"n={mask.sum()}"
-        per_cause = "/".join(str((events[mask] == k).sum()) for k in range(1, n_causes + 1))
+        per_cause = "/".join(str((events[mask] == k + 1).sum()) for k in causes)
         return f"n={mask.sum()}, events={per_cause}"
 
     if len(labels) > 1:
@@ -375,10 +396,10 @@ def plot_expected_survival(model, X, partition=None, y=None, time_grid=None,
     if show_empirical:
         handles.append(Line2D([], [], color="0.15", linewidth=2, linestyle="--",
                               label="Aalen-Johansen" + (" (95% CI)" if empirical_ci else "")))
-    if n_causes > 1:
+    if len(causes) > 1:
         # Saturation levels, shown in the hue of the first group.
         handles += [Line2D([], [], color=color, linewidth=2.5, label=f"Cause {k + 1}")
-                    for k, color in enumerate(colors[0])]
+                    for k, color in zip(causes, colors[0])]
     if len(labels) > 1:
         handles += [Line2D([], [], color=group_colors[0], linewidth=2.5, label=f"Group {label}")
                     for label, group_colors in zip(labels, colors)]
