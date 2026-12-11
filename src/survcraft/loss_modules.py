@@ -126,9 +126,7 @@ class BaseSurvivalLoss(torch.nn.Module, abc.ABC):
     implements :class:`survcraft.adapters.TorchModel` prediction modes,
     returning matrices for shared time vectors and vectors for summaries.
 
-    Losses return a zero-dimensional tensor to minimize. Reductions differ
-    by objective: full likelihood and classification losses take means,
-    while partial likelihood takes a sum over events. Not all objectives
+    Losses return a zero-dimensional tensor to minimize. Not all objectives
     yield finite or differentiable results for empty or event-free inputs.
     The caller controls training/evaluation mode and autograd.
 
@@ -228,48 +226,21 @@ class BaseSurvivalLoss(torch.nn.Module, abc.ABC):
         """
 
     def __add__(self, other):
-        r"""Construct a sum of two losses.
-
-        Parameters
-        ----------
-        other : BaseSurvivalLoss
-            Objective to add.
-
-        Returns
-        -------
-        LinearCombinationLoss
-            Flattened weighted combination sharing the original loss modules.
-        """
+        r"""
+        Adds the 'other' loss to the current loss.
+        Only ever called by the python interpreter, not by user code."""
         return LinearCombinationLoss([self, other], torch.tensor([1.0, 1.0]))
 
     def __mul__(self, num: float):
-        r"""Construct a scalar-weighted loss.
-
-        Parameters
-        ----------
-        num : float
-            Scalar loss coefficient.
-
-        Returns
-        -------
-        LinearCombinationLoss
-            Flattened weighted combination sharing the original loss modules.
+        r"""Multiplies the loss by a scalar.
+        Only ever called by the python interpreter, not by user code.
         """
         return LinearCombinationLoss([self], torch.tensor([num]))
 
     def __rmul__(self, num: float):
-        r"""Construct a scalar-weighted loss.
-
-        Parameters
-        ----------
-        num : float
-            Scalar loss coefficient.
-
-        Returns
-        -------
-        LinearCombinationLoss
-            Flattened weighted combination sharing the original loss modules.
-        """
+        r"""Same as __mul__, for handling the case of a scalar on the left, 
+        without raising a TypeError but by falling to the other case instead.
+        Only ever called by the python interpreter, not by user code."""
         return self * num
 
 
@@ -297,11 +268,9 @@ class LinearCombinationLoss(BaseSurvivalLoss):
 
     Notes
     -----
-    Computes :math:`L=\sum_j c_jL_j` without additional normalization.
-    Nested weights are multiplied and flattened. Construction currently
+    No normalization is applied to the coefficients. Construction currently
     creates CPU unit-coefficient tensors for simple components; build on
     CPU then move the whole combination when using an accelerator.
-    Uses the scalar and device contracts of :class:`BaseSurvivalLoss`.
     """
     def __init__(self, losses, coeffs):
         r"""Initialize objective options and registered state.
@@ -391,18 +360,15 @@ def _use_parallelized_standard_fll(model, gpu):
     Parameters
     ----------
     model : callable
-        Model passed to the loss. A :class:`survcraft.adapters.TorchModel`
-        exposes its survival module as ``model.survival_module``; any other
-        callable is only guaranteed to support ``"density"`` and
-        ``"survival"``.
+        Model passed to the loss.
     gpu : bool
         Evaluation path of the loss.
 
     Returns
     -------
     bool
-        True to use :func:`compute_standard_fll_parallelized`, False to use
-        :func:`compute_standard_fll`.
+        True to use `compute_standard_fll_parallelized`, False to use
+        `compute_standard_fll`.
 
     Notes
     -----
@@ -419,9 +385,7 @@ def _use_parallelized_standard_fll(model, gpu):
       survival only on censored samples (n rows in total, network included);
       the joint call evaluates both outputs on every row. Sharing per-row
       intermediates is not expected to compensate for the additional work,
-      so it is used only if the module declares
-      ``prefer_joint_call = True``, i.e. a call has a large cost independent
-      of the number of rows.
+      so it is used only if the module declares ``prefer_joint_call = True``
 
     The decision reads class attributes only: no device synchronization.
     """
@@ -436,7 +400,7 @@ def _use_parallelized_standard_fll(model, gpu):
 def compute_standard_fll_parallelized(model, x, events, times, gpu, censoring_alpha, check_divergence="raise"):
     r"""Evaluate the standard full negative log likelihood with one joint model call.
 
-    Same value and signature as :func:`compute_standard_fll`, but survival and
+    Same value and signature as `compute_standard_fll`, but survival and
     density come from a single ``"survival_and_density"`` call instead of two
     separate ones. This pays off for modules that derive one quantity from the
     other (e.g. density = hazard * survival, or finite-element models whose
@@ -446,7 +410,7 @@ def compute_standard_fll_parallelized(model, x, events, times, gpu, censoring_al
     Parameters
     ----------
     model, x, events, times, censoring_alpha, check_divergence
-        As in :func:`compute_standard_fll`.
+        As in `compute_standard_fll`.
     gpu : bool
         Unused: the joint call already evaluates the whole batch with fixed
         shapes, which is the gpu path; it is kept for a uniform signature.
@@ -518,6 +482,7 @@ def _evaluate_at_paired_times(model, mode, x, times, rows, gpu, check_divergence
         preds = model(mode, x, times.unsqueeze(-1), check_divergence=check_divergence)
     else:
         preds = model(mode, x[rows], times[rows].unsqueeze(-1), check_divergence=check_divergence)
+    
     # drop the single time column: (n, 1) -> (n,), (n, 1, K) -> (n, K)
     preds = preds[:, 0]
 
@@ -731,8 +696,7 @@ class FullLikelihoodLoss(BaseSurvivalLoss):
     an (n, n) matrix inside the others. For ``"all_cause"``, ``joint_call``
     chooses between two calls (density, survival) and one joint
     ``"survival_and_density"`` call; see :func:`_use_parallelized_standard_fll` for the
-    automatic rule. Uses the :class:`BaseSurvivalLoss`
-    contract.
+    automatic rule.
     """
     # arguments shown in history_key when not at their defaults
     objective_params = ("censoring_alpha", "target")
@@ -1025,7 +989,6 @@ class ClassificationLoss(BaseSurvivalLoss):
     Subclasses select times with get_times and a classification criterion
     with get_classification_loss. The indexed path requires a scalar mean;
     the masked path requires reduction="none" and one loss per triple.
-    Uses :class:`BaseSurvivalLoss`.
     """
     # arguments shown in history_key when not at their defaults
     objective_params = ("target",)
@@ -1155,23 +1118,12 @@ class ClassificationBatchTimesLoss(ClassificationLoss):
     random_sampling : bool, default=False
         Randomly permute candidates before truncation when the count exceeds
         max_times. Uses the global PyTorch RNG on the time tensor's device.
-    gpu_mode : bool, default=False
-        Select the masked reduction when True or indexed mean when False;
-        see ClassificationLoss. Either path supports CPU or CUDA tensors.
-    target : {"latent", "cif", "all_cause"}, default="latent"
-        Classified probability; see ClassificationLoss.
-
-    Attributes
-    ----------
-    gpu : bool
-        Selected reduction path, initialized from gpu_mode.
-    target : str
-        Selected classification target.
+    gpu_mode, target
+        See :class:`ClassificationLoss`.
 
     Notes
     -----
-    Abstract classification family using :class:`ClassificationLoss`.
-    Without random sampling, takes the first max_times candidates in their
+    Abstract: subclasses supply get_classification_loss. Without random sampling, takes the first max_times candidates in their
     current order (sorted if unique_times=True). Repeated times otherwise
     contribute repeatedly to the loss. Candidate options are not validated.
     Event-time extraction and optional deduplication still require dynamic
@@ -1234,26 +1186,17 @@ class ClassificationFixedTimesLoss(ClassificationLoss):
     times : torch.Tensor, shape (n_pred_times,), optional
         Shared evaluation times on the model device. A real tensor is
         required for evaluation despite the constructor default None.
-    gpu_mode : bool, default=False
-        Select the masked reduction when True or indexed mean when False;
-        see ClassificationLoss. Either path supports CPU or CUDA tensors.
-    target : {"latent", "cif", "all_cause"}, default="latent"
-        Classified probability; see ClassificationLoss.
+    gpu_mode, target
+        See :class:`ClassificationLoss`.
 
     Attributes
     ----------
     times : torch.Tensor or None
         Ordinary attribute, not a registered buffer.
-    gpu : bool
-        Selected reduction path, initialized from gpu_mode.
-    target : str
-        Selected classification target.
 
     Notes
     -----
-    Abstract family requiring get_classification_loss in a subclass.
-    Uses :class:`ClassificationLoss`; times are not converted or moved
-    by module.to().
+    Abstract: subclasses supply get_classification_loss.
     """
     # arguments shown in history_key when not at their defaults
     objective_params = ("times", "target")
@@ -1289,37 +1232,11 @@ class ClassificationFixedTimesLoss(ClassificationLoss):
 class BrierBatchTimesLoss(ClassificationBatchTimesLoss):
     r"""Compute unweighted Brier error on a configurable batch grid.
 
-    Parameters
-    ----------
-    max_times : int or None, default=100
-        Maximum evaluation grid length; should be positive. None keeps every
-        candidate time.
-    only_event_times : bool, default=True
-        Use event times (of any cause) if there are events; otherwise use all
-        observed times.
-    unique_times : bool, default=False
-        Remove duplicates before truncation using torch.unique.
-    random_sampling : bool, default=False
-        Randomly permute candidates before truncation when the count exceeds
-        max_times. Uses the global PyTorch RNG on the time tensor's device.
-    gpu_mode : bool, default=False
-        Select the masked reduction when True or indexed mean when False;
-        see ClassificationLoss. Either path supports CPU or CUDA tensors.
-    target : {"latent", "cif", "all_cause"}, default="latent"
-        Classified probability; see ClassificationLoss.
+    Parameters are those of :class:`ClassificationBatchTimesLoss`.
 
     Notes
     -----
-    Predictions :math:`p_{ijk}`, informative masks :math:`M_{ijk}` and binary
-    labels :math:`y_{ijk}` over (sample, time, cause) triples depend on the
-    target and are defined in :class:`ClassificationLoss`; ``"all_cause"``
-    is the single-risk objective on failure probabilities. The reduction is
-    a mean over all informative triples. No IPCW correction is applied. An
-    empty mask can produce NaN.
-
-    Uses inherited :class:`ClassificationBatchTimesLoss` selection options.
     Computes :math:`L=\sum_{ijk}M_{ijk}(p_{ijk}-y_{ijk})^2/\sum_{ijk}M_{ijk}`.
-    Uses the :class:`BaseSurvivalLoss` scalar contract.
     """
     @staticmethod
     def get_classification_loss():
@@ -1336,35 +1253,10 @@ class BrierBatchTimesLoss(ClassificationBatchTimesLoss):
 class BCEBatchTimesLoss(ClassificationBatchTimesLoss):
     r"""Compute binary cross entropy on a configurable batch grid.
 
-    Parameters
-    ----------
-    max_times : int or None, default=100
-        Maximum evaluation grid length; should be positive. None keeps every
-        candidate time.
-    only_event_times : bool, default=True
-        Use event times (of any cause) if there are events; otherwise use all
-        observed times.
-    unique_times : bool, default=False
-        Remove duplicates before truncation using torch.unique.
-    random_sampling : bool, default=False
-        Randomly permute candidates before truncation when the count exceeds
-        max_times. Uses the global PyTorch RNG on the time tensor's device.
-    gpu_mode : bool, default=False
-        Select the masked reduction when True or indexed mean when False;
-        see ClassificationLoss. Either path supports CPU or CUDA tensors.
-    target : {"latent", "cif", "all_cause"}, default="latent"
-        Classified probability; see ClassificationLoss.
+    Parameters are those of :class:`ClassificationBatchTimesLoss`.
 
     Notes
     -----
-    Predictions :math:`p_{ijk}`, informative masks :math:`M_{ijk}` and binary
-    labels :math:`y_{ijk}` over (sample, time, cause) triples depend on the
-    target and are defined in :class:`ClassificationLoss`; ``"all_cause"``
-    is the single-risk objective on failure probabilities. The reduction is
-    a mean over all informative triples. No IPCW correction is applied. An
-    empty mask can produce NaN.
-
-    Uses inherited :class:`ClassificationBatchTimesLoss` selection options.
     Computes
 
     .. math::
@@ -1375,7 +1267,6 @@ class BCEBatchTimesLoss(ClassificationBatchTimesLoss):
     With ``"latent"`` the logarithms act on :math:`S_k` (label 1 while at
     risk) and on :math:`1-S_k` (label 0 after an event of cause k).
     PyTorch binary_cross_entropy clamps log terms to at least -100.
-    Uses the :class:`BaseSurvivalLoss` scalar contract.
     """
     @staticmethod
     def get_classification_loss():
@@ -1395,40 +1286,24 @@ class BrierLoss(BrierBatchTimesLoss):
     Parameters
     ----------
     target : {"all_cause", "latent", "cif"}, default="all_cause"
-        Classified probability; see ClassificationLoss. The default is the
-        single-risk objective on failure probabilities, ``"latent"`` and
-        ``"cif"`` are the competing-risks objectives on the latent survivals
-        and on the cumulative incidence functions.
-    gpu_mode : bool, default=False
-        Select the masked reduction when True or indexed mean when False;
-        see ClassificationLoss. Either path supports CPU or CUDA tensors.
+        Classified probability; see :class:`ClassificationLoss`. Unlike
+        the parent classes, the default is ``"all_cause"``.
+    gpu_mode
+        See :class:`ClassificationLoss`.
 
     Notes
     -----
     Shortcut for ``BrierBatchTimesLoss(max_times=None, unique_times=True)``:
     evaluation times are all unique event times of any cause, or all unique
     observed times when no events occur, without truncation or sampling.
-    Predictions :math:`p_{ijk}`, informative masks :math:`M_{ijk}` and labels
-    :math:`y_{ijk}` are those of :class:`ClassificationLoss`, and
-
-    .. math::
-
-        L=\sum_{ijk}M_{ijk}(p_{ijk}-y_{ijk})^2/\sum_{ijk}M_{ijk}.
-
-    With ``target="all_cause"`` this is the single-risk Brier error on
-    :math:`F_i(u_j)` over informative (sample, time) pairs; codes are
-    collapsed to ``event > 0``. With ``target="latent"``, using the latent
-    survivals :math:`S_k` produced by each cause-specific module, a sample
-    contributes at time :math:`u_j`
+    With ``target="latent"`` a sample contributes at time :math:`u_j`
 
     .. math::
 
         \sum_k\bigl(1-S_{ik}(u_j)\bigr)^2\ \text{if}\ t_i>u_j,\qquad
         S_{id_i}(u_j)^2\ \text{if}\ t_i\leq u_j\ \text{and}\ d_i>0,
 
-    and nothing after censoring. With a single-cause model every target gives
-    the same loss up to rounding. No IPCW correction is applied. An empty
-    mask produces NaN. Uses the :class:`BaseSurvivalLoss` contract.
+    and nothing after censoring.
 
     See Also
     --------
@@ -1462,7 +1337,6 @@ class SquaredLoss(BaseSurvivalLoss):
     it does not account for the censoring distribution.
 
     Requests expected_time; the distribution must implement a finite mean.
-    Uses the :class:`BaseSurvivalLoss` contract.
     """
     def forward(self, model, x, events, times, *, check_divergence="raise"):
         r"""Compute the scalar objective defined by this loss.
@@ -1741,7 +1615,7 @@ class PartialLikelihoodLoss(BaseSurvivalLoss):
     Event-free batches return a device-local scalar zero without gradients;
     non-finite log terms are replaced by zero.
 
-    Requests hazard and uses the :class:`BaseSurvivalLoss` contract.
+    Requests hazard.
     The positive epsilon contract is not validated by the constructor.
     """
     # arguments shown in history_key when not at their defaults
